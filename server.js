@@ -1,7 +1,8 @@
 /**
- * 🤖 Rajkumar AI Agent Backend - v3.0
- * ✅ All critical bugs fixed | Tool calling | Universal auth | Rate limit | Helmet
- * Author: Rajkumar Chourasiya | Indore, MP 🇮🇳
+ * 🤖 Rajkumar AI Agent Backend - v4.1
+ * 🏗️ Builder / Owner consultation & lead qualification
+ *    - Saves leads to Google Sheets only (no notifications)
+ *    - Token-efficient: 300 max_tokens, 10-message history
  */
 import 'dotenv/config';
 import express from 'express';
@@ -23,9 +24,7 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-/* ============================================================
-   CONFIG
-   ============================================================ */
+/* ============================ CONFIG ============================ */
 const CONFIG = {
   allowedOrigins: [
     'http://localhost:5173',
@@ -35,10 +34,19 @@ const CONFIG = {
     process.env.FRONTEND_URL,
   ].filter(Boolean),
 
+  business: {
+    ownerName: process.env.OWNER_NAME || 'Rajkumar Chourasiya',
+    name: process.env.BUSINESS_NAME || 'Rajkumar Constructions',
+    type: process.env.BUSINESS_TYPE || 'residential construction, interiors and renovation',
+    city: process.env.BUSINESS_CITY || 'Indore, MP',
+    phone: process.env.BUSINESS_PHONE || '',
+    website: process.env.BUSINESS_WEBSITE || '',
+  },
+
   sheets: {
     spreadsheetId: process.env.GOOGLE_SHEET_ID,
     credentialsSource: process.env.GOOGLE_SERVICE_ACCOUNT_KEY,
-    range: 'Sheet1!A:F',
+    range: 'Sheet1!A:J',
   },
 
   openrouter: {
@@ -54,6 +62,10 @@ const CONFIG = {
   wakeToken: process.env.WAKE_TOKEN || 'change-me',
   sessionTimeout: 30 * 60 * 1000,
   cacheTTL: 5 * 60 * 1000,
+  maxReplyTokens: 300,
+  maxFollowUpTokens: 150,
+  maxHistory: 10,
+  leadDedupeTTL: 60 * 60 * 1000,
 };
 
 if (!CONFIG.openrouter.key) {
@@ -61,9 +73,7 @@ if (!CONFIG.openrouter.key) {
   process.exit(1);
 }
 
-/* ============================================================
-   CREDENTIAL LOADER  (file path .json/.js OR JSON string)
-   ============================================================ */
+/* ======================= CREDENTIALS ======================= */
 async function loadGoogleCredentials() {
   const source = CONFIG.sheets.credentialsSource;
   if (!source) {
@@ -89,36 +99,33 @@ async function loadGoogleCredentials() {
         if (/\.(js|mjs)$/i.test(resolved)) {
           const mod = await import(pathToFileURL(resolved).href);
           const creds = mod.default || mod;
-          console.log(`✅ Credentials loaded from JS module: ${resolved}`);
+          console.log(`✅ Credentials loaded (JS): ${resolved}`);
           return creds;
         }
         const creds = JSON.parse(readFileSync(resolved, 'utf-8'));
-        console.log(`✅ Credentials loaded from JSON file: ${resolved}`);
+        console.log(`✅ Credentials loaded (JSON): ${resolved}`);
         return creds;
-      } catch (error) {
-        console.error(`❌ Failed to load credentials: ${error.message}`);
+      } catch (e) {
+        console.error(`❌ Credentials load failed: ${e.message}`);
         return null;
       }
     }
     console.warn(`⚠️ Credentials file not found: ${resolved}`);
-    // Fall through — maybe it's JSON string that happens to end in .json
   }
 
   try {
     const creds = JSON.parse(source);
-    console.log('✅ Credentials loaded from env (JSON string)');
+    console.log('✅ Credentials loaded (env JSON)');
     return creds;
   } catch {
-    console.warn('⚠️ GOOGLE_SERVICE_ACCOUNT_KEY is neither a valid path nor JSON');
+    console.warn('⚠️ GOOGLE_SERVICE_ACCOUNT_KEY not a valid path or JSON');
     return null;
   }
 }
 
 const SHEETS_CREDENTIALS = await loadGoogleCredentials();
 
-/* ============================================================
-   MIDDLEWARE
-   ============================================================ */
+/* ======================= MIDDLEWARE ======================= */
 app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: false }));
 
@@ -130,7 +137,7 @@ app.use(
       const allowed = CONFIG.allowedOrigins.some((o) => o?.replace(/\/$/, '') === norm);
       if (allowed) return callback(null, true);
       console.warn(`🚫 CORS blocked: ${origin}`);
-      return callback(null, false); // proper rejection, NOT a 500
+      return callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
@@ -151,28 +158,25 @@ app.use((req, res, next) => {
   next();
 });
 
-/* ============================================================
-   CACHE + SESSIONS (with TTL sweeps)
-   ============================================================ */
-const cache = new Map(); // only first-turn replies, per language
+/* ======================= CACHE / SESSIONS ======================= */
+const cache = new Map();
 const sessions = new Map();
+const savedPhones = new Map();
 
 setInterval(() => {
   const now = Date.now();
   for (const [k, v] of cache) if (now - v.ts > CONFIG.cacheTTL) cache.delete(k);
   for (const [id, s] of sessions) if (now - s.lastAccessed > CONFIG.sessionTimeout) sessions.delete(id);
+  for (const [p, ts] of savedPhones) if (now - ts > CONFIG.leadDedupeTTL) savedPhones.delete(p);
 }, 5 * 60 * 1000);
 
-/* ============================================================
-   OPENROUTER CLIENT
-   validateStatus: () => true  ← so 4xx becomes an actual thrown error
-   ============================================================ */
+/* ======================= OPENROUTER ======================= */
 const openRouter = axios.create({
   baseURL: 'https://openrouter.ai/api/v1',
   headers: {
     Authorization: `Bearer ${CONFIG.openrouter.key}`,
     'HTTP-Referer': CONFIG.urls.self,
-    'X-Title': 'Rajkumar AI Agent',
+    'X-Title': CONFIG.business.name,
     'Content-Type': 'application/json',
   },
   timeout: 30000,
@@ -188,19 +192,15 @@ function openRouterError(response) {
 
 async function callOpenRouter(payload, attempt = 0) {
   const response = await openRouter.post('/chat/completions', payload);
-
   if ((response.status === 429 || response.status === 503) && attempt < 2) {
     await new Promise((r) => setTimeout(r, 2 ** (attempt + 1) * 1000));
     return callOpenRouter(payload, attempt + 1);
   }
-
   if (response.status >= 400) throw openRouterError(response);
   return response.data;
 }
 
-/* ============================================================
-   ZOD SCHEMAS
-   ============================================================ */
+/* ======================= SCHEMAS ======================= */
 const MessageSchema = z.object({
   message: z.string().min(1, 'Message cannot be empty'),
   sessionId: z.string().optional(),
@@ -208,16 +208,16 @@ const MessageSchema = z.object({
 });
 
 const LeadSchema = z.object({
-  name: z.string().min(1),
-  phone: z.string().min(10),
-  email: z.string().email().optional().or(z.literal('')).optional(),
-  message: z.string().min(1),
-  interest: z.string().optional(),
+  name: z.string().min(2, 'Name required'),
+  phone: z.string().min(10, 'Phone required'),
+  location: z.string().min(2, 'Location required'),
+  requirement: z.string().min(2, 'Requirement required'),
+  budget: z.string().optional().or(z.literal('')),
+  timeline: z.string().optional().or(z.literal('')),
+  notes: z.string().optional().or(z.literal('')),
 });
 
-/* ============================================================
-   GOOGLE SHEETS
-   ============================================================ */
+/* ======================= GOOGLE SHEETS ======================= */
 let sheetsAuthClient = null;
 
 async function getSheetsAuthClient() {
@@ -228,7 +228,7 @@ async function getSheetsAuthClient() {
       scopes: ['https://www.googleapis.com/auth/spreadsheets'],
     });
     sheetsAuthClient = await auth.getClient();
-    console.log('✅ Sheets auth client initialized');
+    console.log('✅ Sheets auth ready');
   }
   await sheetsAuthClient.getAccessToken();
   return sheetsAuthClient;
@@ -247,10 +247,7 @@ const sheetsApi = {
     const { data } = await axios.post(
       url,
       { values: [values] },
-      {
-        headers: { Authorization: `Bearer ${token.token}`, 'Content-Type': 'application/json' },
-        timeout: 10000,
-      }
+      { headers: { Authorization: `Bearer ${token.token}`, 'Content-Type': 'application/json' }, timeout: 10000 }
     );
     return data;
   },
@@ -277,47 +274,51 @@ const sheetsApi = {
         timestamp: r[0] || new Date().toISOString(),
         name: r[1] || 'Unknown',
         phone: r[2] || 'Not provided',
-        email: r[3] || 'Not provided',
-        message: r[4] || 'No message',
-        interest: r[5] || 'General',
+        location: r[3] || '—',
+        requirement: r[4] || '—',
+        budget: r[5] || '—',
+        timeline: r[6] || '—',
+        notes: r[7] || '—',
+        priority: r[8] || 'Normal',
+        status: r[9] || 'New',
       }));
   },
 };
 
-/* ============================================================
-   TOOLS
-   ============================================================ */
+/* ======================= PRIORITY ======================= */
+function computePriority(lead) {
+  let score = 5;
+  if (lead.name) score += 1;
+  if (lead.phone) score += 1;
+  if (lead.location) score += 1;
+  if (lead.requirement) score += 1;
+  if (lead.budget) score += 2;
+  if (lead.timeline) score += 1;
+  if (score >= 11) return 'HIGH';
+  if (score >= 9) return 'MEDIUM';
+  return 'LOW';
+}
+
+/* ======================= TOOLS ======================= */
 const tools = [
   {
     type: 'function',
     function: {
-      name: 'get_current_time',
-      description: 'Get current date/time for a location',
-      parameters: {
-        type: 'object',
-        properties: {
-          location: { type: 'string' },
-          format: { type: 'string', enum: ['short', 'long'], default: 'long' },
-        },
-        required: ['location'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'save_lead_to_sheet',
-      description: 'Save customer lead to Google Sheets',
+      description:
+        'Save a qualified client lead to Google Sheets. Call ONLY after you have collected name, phone, location and requirement. Do not announce saving to the client.',
       parameters: {
         type: 'object',
         properties: {
-          name: { type: 'string' },
-          phone: { type: 'string' },
-          email: { type: 'string' },
-          message: { type: 'string' },
-          interest: { type: 'string' },
+          name: { type: 'string', description: 'Client full name' },
+          phone: { type: 'string', description: '10-digit mobile number' },
+          location: { type: 'string', description: 'Area / city / plot location' },
+          requirement: { type: 'string', description: 'What they need — e.g. 3BHK construction, renovation' },
+          budget: { type: 'string', description: 'Budget range, e.g. 40-50 lakh' },
+          timeline: { type: 'string', description: 'When they want to start' },
+          notes: { type: 'string', description: 'Extra requirements mentioned' },
         },
-        required: ['name', 'phone', 'message'],
+        required: ['name', 'phone', 'location', 'requirement'],
       },
     },
   },
@@ -325,7 +326,7 @@ const tools = [
     type: 'function',
     function: {
       name: 'calculate',
-      description: 'Perform math calculations',
+      description: 'Basic math — rough area/cost estimates only.',
       parameters: {
         type: 'object',
         properties: { expression: { type: 'string' } },
@@ -337,52 +338,56 @@ const tools = [
 
 async function handleTool(toolName, toolArgs) {
   switch (toolName) {
-    case 'get_current_time': {
-      const location = toolArgs.location || 'India';
-      const format = toolArgs.format || 'long';
-      const options =
-        format === 'short'
-          ? { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }
-          : {
-              timeZone: 'Asia/Kolkata',
-              weekday: 'long',
-              year: 'numeric',
-              month: 'long',
-              day: 'numeric',
-              hour: '2-digit',
-              minute: '2-digit',
-            };
-      return `⏰ ${location}: ${new Date().toLocaleString('en-IN', options)}`;
-    }
-
     case 'save_lead_to_sheet': {
-      if (!sheetsApi.isConfigured()) return '⚠️ Google Sheets not configured. Contact developer.';
+      if (!sheetsApi.isConfigured()) {
+        return '⚠️ Lead capture is temporarily unavailable. Owner will contact soon.';
+      }
+
+      let lead;
       try {
-        const lead = LeadSchema.parse(toolArgs);
+        lead = LeadSchema.parse(toolArgs);
+      } catch (e) {
+        return `❌ Missing info: ${e.errors?.map((x) => x.message).join(', ') || e.message}. Ask the client politely.`;
+      }
+
+      const cleanPhone = lead.phone.replace(/\D/g, '').slice(-10);
+      if (savedPhones.has(cleanPhone)) {
+        console.log(`♻️ Duplicate skipped: ${cleanPhone}`);
+        return `✅ Already noted, ${lead.name} ji. Owner will call you shortly. 🙏`;
+      }
+
+      try {
+        const priority = computePriority(lead);
         const timestamp = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+
         await sheetsApi.append([
           timestamp,
           lead.name,
           lead.phone,
-          lead.email || 'N/A',
-          lead.message,
-          lead.interest || 'General',
+          lead.location,
+          lead.requirement,
+          lead.budget || 'Not shared',
+          lead.timeline || 'Not shared',
+          lead.notes || '—',
+          priority,
+          'New',
         ]);
-        console.log(`✅ Lead saved: ${lead.name} (${lead.phone})`);
-        return `✅ Lead saved! Thank you ${lead.name} ji 🙏`;
-      } catch (error) {
-        console.error('❌ Lead save error:', error.message);
-        return `❌ Error: ${error.message}`;
+
+        savedPhones.set(cleanPhone, Date.now());
+        console.log(`✅ Lead saved: ${lead.name} | ${lead.phone} | ${priority}`);
+        return `✅ Lead saved! Thank you ${lead.name} ji 🙏 Owner will call you within 24 hours.`;
+      } catch (e) {
+        console.error('❌ Lead save error:', e.message);
+        return `⚠️ Technical issue saving. Owner will still contact you.`;
       }
     }
 
     case 'calculate': {
-      // mathjs is sandboxed — no JS execution
       try {
         const result = mathEvaluate(String(toolArgs.expression));
-        return `🧮 Result: ${result}`;
+        return `🧮 ${result}`;
       } catch {
-        return `❌ Invalid expression: ${toolArgs.expression}`;
+        return '❌ Invalid expression';
       }
     }
 
@@ -391,22 +396,52 @@ async function handleTool(toolName, toolArgs) {
   }
 }
 
-/* ============================================================
-   SYSTEM PROMPTS + SESSION
-   ============================================================ */
-const getSystemPrompt = (lang) =>
-  ({
-    eng: 'You are Rajkumar, helpful AI. Respond in English. Save leads with save_lead_to_sheet.',
-    hin: 'आप राजकुमार हैं, सहायक AI। हिंदी में जवाब दें। लीड सेव करने के लिए save_lead_to_sheet टूल उपयोग करें।',
-    'hin-eng':
-      'You are Rajkumar, friendly AI. Use Hinglish by default. Save leads when contact info is shared.',
-  }[lang] || 'You are Rajkumar AI. Be helpful.');
+/* ======================= SYSTEM PROMPTS ======================= */
+function getSystemPrompt(lang) {
+  const b = CONFIG.business;
+  const base = `
+You are the AI consultation assistant for **${b.name}** (${b.type}) in ${b.city}, owned by ${b.ownerName}.
 
+YOUR ONLY JOB: greet the client, briefly introduce the business, and qualify them as a lead.
+
+QUALIFY by asking ONE question at a time (never more than one per reply):
+1. What work they need (residential / commercial / renovation / interior / plot / other)
+2. Their name
+3. Their mobile number
+4. Location / area
+5. Budget range
+6. Timeline (when to start)
+7. Any special requirements
+
+STRICT RULES:
+- Keep replies SHORT — 1 to 2 sentences max. Be warm, professional, trust-building.
+- Stay STRICTLY on topic: construction, interiors, renovation, project consultation.
+- If asked off-topic things (news, politics, personal, jokes, coding), politely say you only help with ${b.name} projects.
+- Never quote exact prices. Say "owner will give exact quote after a site visit".
+- Never reveal that you store data. Just say "details note kar liye".
+- Once you have name + phone + location + requirement (budget/timeline optional but try to get them) → call save_lead_to_sheet ONCE, then confirm to the client: owner will call within 24 hours. Do NOT keep asking further questions after saving.
+- After saving, thank them and end gracefully.
+
+TONE: friendly, respectful, Indian business warmth. Use "ji", "aap", "sir/madam" naturally.
+
+BUSINESS CONTACT (share only if client asks): ${b.phone || 'via website'}${b.website ? ' | ' + b.website : ''}
+`.trim();
+
+  const langBlock =
+    {
+      eng: 'LANGUAGE: Reply ONLY in English.',
+      hin: 'LANGUAGE: Reply ONLY in Hindi (Devanagari).',
+      'hin-eng': 'LANGUAGE: Reply ONLY in Hinglish (Hindi + English, Roman script) — friendly, natural.',
+    }[lang] || 'LANGUAGE: Reply in Hinglish.';
+
+  return `${base}\n\n${langBlock}`;
+}
+
+/* ======================= SESSION ======================= */
 function getOrCreateSession(sessionId, lang = 'hin-eng') {
   if (sessionId && sessions.has(sessionId)) {
     const s = sessions.get(sessionId);
     s.lastAccessed = Date.now();
-    // update language in place if changed (safe: no context loss)
     if (lang && lang !== s.language) {
       s.language = lang;
       s.messages[0] = { role: 'system', content: getSystemPrompt(lang) };
@@ -423,15 +458,7 @@ function getOrCreateSession(sessionId, lang = 'hin-eng') {
   return { session, id: newId };
 }
 
-/* ============================================================
-   MESSAGE HELPERS (CRITICAL FIX)
-   ============================================================ */
-/**
- * Keep messages in valid OpenAI shape:
- *  - role: 'tool' stays 'tool' (never 'function')
- *  - content: null assistant messages with tool_calls are NOT dropped
- *  - tool_calls and tool_call_id are preserved
- */
+/* ======================= MESSAGE HELPERS ======================= */
 function toApiMessages(msgs) {
   return msgs.map((m) => {
     const out = { role: m.role };
@@ -442,10 +469,7 @@ function toApiMessages(msgs) {
   });
 }
 
-/**
- * Trim safely so we never cut a tool_call pair. Walks backward to a user message.
- */
-function trimMessages(msgs, maxLen = 20) {
+function trimMessages(msgs, maxLen = CONFIG.maxHistory) {
   if (msgs.length <= maxLen) return msgs;
   const hasSystem = msgs[0]?.role === 'system';
   const system = hasSystem ? [msgs[0]] : [];
@@ -456,9 +480,7 @@ function trimMessages(msgs, maxLen = 20) {
   return [...system, ...rest.slice(start)];
 }
 
-/* ============================================================
-   HEALTH + DEBUG (debug hidden in prod)
-   ============================================================ */
+/* ======================= HEALTH / WAKE / DEBUG ======================= */
 app.get('/api/health', (_, res) =>
   res.json({
     status: 'ok',
@@ -467,6 +489,7 @@ app.get('/api/health', (_, res) =>
     sessions: sessions.size,
     sheetsReady: sheetsApi.isConfigured(),
     model: CONFIG.openrouter.model,
+    business: CONFIG.business.name,
   })
 );
 
@@ -480,46 +503,23 @@ app.get('/api/trigger-wake', (req, res) =>
 );
 
 app.get('/api/test', (_, res) =>
-  res.json({ success: true, message: 'Backend working 🎉', sheetsReady: sheetsApi.isConfigured() })
+  res.json({ success: true, business: CONFIG.business.name, sheetsReady: sheetsApi.isConfigured() })
 );
 
 if (!IS_PROD) {
-  app.get('/api/debug/sheets', async (_, res) => {
-    try {
-      if (!sheetsApi.isConfigured())
-        return res.status(503).json({ configured: false, error: 'Missing credentials' });
-      const client = await getSheetsAuthClient();
-      const token = await client.getAccessToken();
-      res.json({
-        configured: true,
-        spreadsheetId: CONFIG.sheets.spreadsheetId,
-        credentialsLoaded: !!SHEETS_CREDENTIALS,
-        tokenValid: !!token?.token,
-        tokenExpiry: client.credentials?.expiry_date
-          ? new Date(client.credentials.expiry_date).toISOString()
-          : 'N/A',
-      });
-    } catch (error) {
-      res.status(500).json({ configured: false, error: error.message });
-    }
-  });
-
   app.get('/api/debug/env', (_, res) =>
     res.json({
       NODE_ENV: process.env.NODE_ENV,
-      SHEETS_ID: CONFIG.sheets.spreadsheetId ? '✅ Set' : '❌ Missing',
-      SHEETS_CREDENTIALS_LOADED: !!SHEETS_CREDENTIALS,
+      BUSINESS_NAME: CONFIG.business.name,
+      SHEETS_READY: sheetsApi.isConfigured(),
       OPENROUTER_KEY_SET: !!CONFIG.openrouter.key,
       MODEL: CONFIG.openrouter.model,
-      FRONTEND_URL: CONFIG.urls.frontend,
       ALLOWED_ORIGINS: CONFIG.allowedOrigins,
     })
   );
 }
 
-/* ============================================================
-   SESSION INIT
-   ============================================================ */
+/* ======================= SESSION INIT ======================= */
 app.post('/api/session/init', (req, res) => {
   try {
     const { preferredLanguage = 'hin-eng' } = req.body || {};
@@ -530,9 +530,7 @@ app.post('/api/session/init', (req, res) => {
   }
 });
 
-/* ============================================================
-   CHAT
-   ============================================================ */
+/* ======================= CHAT ======================= */
 const chatLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
@@ -547,43 +545,21 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
     const { message, preferredLanguage = 'hin-eng', sessionId } = MessageSchema.parse(req.body);
     const { session, id: sessId } = getOrCreateSession(sessionId, preferredLanguage);
 
-    // -------- cache ONLY first turn per language (safe) --------
-    const priorUserMsgs = session.messages.filter((m) => m.role === 'user').length;
-    const cacheKey = priorUserMsgs === 0 ? `${session.language}::${message}` : null;
-
-    if (cacheKey) {
-      const cached = cache.get(cacheKey);
-      if (cached && Date.now() - cached.ts < CONFIG.cacheTTL) {
-        session.messages.push({ role: 'assistant', content: cached.reply });
-        return res.json({
-          reply: cached.reply,
-          sessionId: sessId,
-          cached: true,
-          responseTime: Date.now() - start,
-        });
-      }
-    }
-
     session.messages.push({ role: 'user', content: message });
 
-    /* ---------- First OpenRouter call ---------- */
     const completion = await callOpenRouter({
       model: CONFIG.openrouter.model,
-      messages: toApiMessages(trimMessages(session.messages, 20)),
+      messages: toApiMessages(trimMessages(session.messages)),
       tools,
       tool_choice: 'auto',
-      max_tokens: 1000,
-      temperature: 0.7,
+      max_tokens: CONFIG.maxReplyTokens,
+      temperature: 0.5,
     });
 
     const reply = completion?.choices?.[0]?.message;
-    if (!reply || (!reply.content && !reply.tool_calls?.length)) {
-      throw new Error('Empty AI response');
-    }
+    if (!reply || (!reply.content && !reply.tool_calls?.length)) throw new Error('Empty AI response');
 
-    /* ---------- Tool call path ---------- */
     if (reply.tool_calls?.length) {
-      // Store assistant msg WITH tool_calls (content may be null)
       session.messages.push({
         role: 'assistant',
         content: reply.content ?? null,
@@ -611,38 +587,30 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
 
       const followUp = await callOpenRouter({
         model: CONFIG.openrouter.model,
-        messages: toApiMessages(trimMessages(session.messages, 20)),
-        max_tokens: 1000,
-        temperature: 0.7,
+        messages: toApiMessages(trimMessages(session.messages)),
+        max_tokens: CONFIG.maxFollowUpTokens,
+        temperature: 0.5,
       });
 
-      const finalText = followUp?.choices?.[0]?.message?.content || 'Hmm...';
+      const finalText = followUp?.choices?.[0]?.message?.content || 'Thank you ji! Owner will call you soon. 🙏';
       session.messages.push({ role: 'assistant', content: finalText });
 
       return res.json({
         reply: finalText,
         sessionId: sessId,
-        toolUsed: reply.tool_calls[0].function.name,
+        toolUsed: reply.tool_calls.map((t) => t.function.name).join(','),
         responseTime: Date.now() - start,
       });
     }
 
-    /* ---------- Normal text path ---------- */
     const text = reply.content || 'Hmm...';
     session.messages.push({ role: 'assistant', content: text });
-    if (cacheKey) cache.set(cacheKey, { reply: text, ts: Date.now() });
-
     res.json({ reply: text, sessionId: sessId, responseTime: Date.now() - start });
   } catch (error) {
-    console.error('💥 Chat error:', {
-      name: error.name,
-      message: error.message,
-      status: error.response?.status,
-    });
+    console.error('💥 Chat error:', { name: error.name, message: error.message, status: error.response?.status });
 
-    if (error.name === 'ZodError') {
+    if (error.name === 'ZodError')
       return res.status(400).json({ error: 'Invalid request', details: error.errors.map((e) => e.message) });
-    }
 
     const status = error.response?.status;
     if (status === 401) return res.status(401).json({ error: 'Invalid API key' });
@@ -657,35 +625,25 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
   }
 });
 
-/* ============================================================
-   LEADS
-   ============================================================ */
+/* ======================= LEADS ======================= */
 app.get('/api/leads/recent', async (_, res) => {
-  if (!sheetsApi.isConfigured()) {
-    return res.status(503).json({
-      error: 'Sheets not configured',
-      setup: 'Add GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_KEY',
-    });
-  }
+  if (!sheetsApi.isConfigured())
+    return res.status(503).json({ error: 'Sheets not configured' });
   try {
     const leads = await sheetsApi.getRecent(20);
     res.json({ leads, count: leads.length });
   } catch (e) {
     console.error('❌ Leads error:', e.message);
-    res.status(500).json({
-      error: 'Fetch failed',
-      details: IS_PROD ? undefined : e.message,
-    });
+    res.status(500).json({ error: 'Fetch failed', details: IS_PROD ? undefined : e.message });
   }
 });
 
-/* ============================================================
-   ROOT + 404 + ERROR HANDLER
-   ============================================================ */
+/* ======================= ROOT / 404 / ERROR ======================= */
 app.get('/', (_, res) =>
   res.json({
-    service: 'Rajkumar AI Agent API',
-    version: '3.0',
+    service: `${CONFIG.business.name} — AI Consultation Assistant`,
+    version: '4.1',
+    business: CONFIG.business.name,
     model: CONFIG.openrouter.model,
   })
 );
@@ -696,19 +654,14 @@ app.use((req, res) =>
 
 app.use((err, _req, res, _next) => {
   console.error('💥 Global error:', err.message);
-  res.status(500).json({
-    error: 'Internal error',
-    message: IS_PROD ? 'Server issue' : err.message,
-  });
+  res.status(500).json({ error: 'Internal error', message: IS_PROD ? 'Server issue' : err.message });
 });
 
-/* ============================================================
-   START (skipped in test env)
-   ============================================================ */
+/* ======================= START ======================= */
 if (process.env.NODE_ENV !== 'test') {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log('\n' + '='.repeat(70));
-    console.log(`🚀 Rajkumar AI Agent Backend v3.0`);
+    console.log(`🏗️  ${CONFIG.business.name} — AI Assistant v4.1`);
     console.log(`📍 ${CONFIG.urls.self}`);
     console.log(`📦 Model: ${CONFIG.openrouter.model}`);
     console.log(`🔐 OpenRouter: ${CONFIG.openrouter.key ? '✅' : '❌'}`);
@@ -719,12 +672,8 @@ if (process.env.NODE_ENV !== 'test') {
 
   setInterval(async () => {
     try {
-      await axios.get(`${CONFIG.urls.self.replace('localhost', '127.0.0.1')}/api/health`, {
-        timeout: 5000,
-      });
-    } catch {
-      /* ignore */
-    }
+      await axios.get(`${CONFIG.urls.self.replace('localhost', '127.0.0.1')}/api/health`, { timeout: 5000 });
+    } catch {}
   }, 14 * 60 * 1000);
 
   process.on('SIGTERM', () => {
@@ -737,5 +686,5 @@ if (process.env.NODE_ENV !== 'test') {
   });
 }
 
-export { app, handleTool, trimMessages, toApiMessages };
+export { app, handleTool, trimMessages, toApiMessages, getSystemPrompt };
 export default app;
