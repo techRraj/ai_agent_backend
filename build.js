@@ -1,6 +1,5 @@
-// build.js
+// build.js — bundle server.js → dist/server.js (only needed if you deploy the bundle)
 import { build } from 'esbuild';
-import { nodeExternalsPlugin } from 'esbuild-node-externals';
 
 build({
   entryPoints: ['server.js'],
@@ -8,13 +7,8 @@ build({
   platform: 'node',
   format: 'esm',
   outfile: 'dist/server.js',
-  plugins: [nodeExternalsPlugin({ 
-    externals: [
-      'express', 'cors', 'dotenv', 'openai', 'googleapis', 'zod', 'node-fetch'
-    ] 
-  })],
+  packages: 'external', // auto-external all node_modules — simpler & safer
   minify: false,
   sourcemap: true,
-  define: { 'process.env.NODE_ENV': '"production"' }
-})
-.catch(() => process.exit(1));
+  define: { 'process.env.NODE_ENV': '"production"' },
+}).catch(() => process.exit(1));

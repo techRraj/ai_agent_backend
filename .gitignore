@@ -1,23 +1,9 @@
-# Environment variables (NEVER commit these!)
+node_modules/
 .env
-.env.local
-.env.production
-
-# Service account keys
-serviceAccountKey.json
-*.pem
-*.json
-
-# Logs
-logs/
+.env.*
+!.env.example
+dist/
 *.log
-
-
-# OS files
 .DS_Store
-Thumbs.db
-
-# IDE
-.idea/
-.vscode/
-*.swp
+serviceaccountkey.json
+serviceaccountkey.js
