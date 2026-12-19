@@ -9,7 +9,7 @@ on:
 
 jobs:
   test:
-    name: Node tests & build
+    name: Node tests
     runs-on: ubuntu-latest
 
     steps:
@@ -26,5 +26,5 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Verify bundle builds
+      - name: Verify production bundle builds
         run: npm run build
