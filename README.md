@@ -1,3 +1,4 @@
+[![CI](https://github.com/techRraj/ai_agent_backend/actions/workflows/ci.yml/badge.svg)](https://github.com/techRraj/ai_agent_backend/actions/workflows/ci.yml)
 # 🏗️ Rajkumar AI Agent — Builder Lead Qualification Chatbot
 
 An AI-powered consultation assistant that qualifies construction/interior clients on a builder's website and saves every lead to Google Sheets — automatically.
